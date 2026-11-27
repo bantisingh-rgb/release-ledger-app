@@ -1,0 +1,24 @@
+# PostgreSQL for the "Docker PostgreSQL" storage option.
+# Port 5433 so it does not clash with a local PostgreSQL on 5432.
+# Bound to 127.0.0.1 only: the default password must not be reachable from the network.
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: release-ledger-db
+    environment:
+      POSTGRES_USER: ledger
+      POSTGRES_PASSWORD: ledger
+      POSTGRES_DB: ledger
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - ledger-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledger -d ledger"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  ledger-pgdata:

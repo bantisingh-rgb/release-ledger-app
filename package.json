@@ -1,0 +1,30 @@
+{
+  "name": "release-ledger-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Release ledger with full CRUD. Stores data in a JSON file, PostgreSQL, or PostgreSQL in Docker (chosen on first open).",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js",
+    "check": "node test/check.js",
+    "db:up": "docker compose up -d --wait",
+    "db:down": "docker compose down"
+  },
+  "nodemonConfig": {
+    "watch": ["src"],
+    "ext": "js,json",
+    "ignore": ["data/**", "config.json", "test/**"],
+    "delay": 500
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "4.22.3",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "nodemon": "3.1.14"
+  }
+}

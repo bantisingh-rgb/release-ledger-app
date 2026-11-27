@@ -1,0 +1,5 @@
+node_modules/
+# Holds the chosen storage and the PostgreSQL password.
+config.json
+# JSON-file storage lives here by default.
+data/

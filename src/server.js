@@ -6,7 +6,7 @@ const express = require('express');
 const { SCHEMA, COLLECTIONS, UUID_RE, HttpError, isCollection, validate, ticketId, ticketUrl } = require('./schema');
 const { ROOT, DEFAULT_JSON, DOCKER_PG, loadConfig, saveConfig, buildConfig, createStore } = require('./config');
 const { parseLedgerText, loadLedgerFile, toFlat, toNested, countRows } = require('./import');
-const { GitSync, groupTarget, completeRepo, normUrl } = require('./sync');
+const { GitSync, checkCommit, groupTarget, completeRepo, normUrl } = require('./sync');
 
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT) || 4310;
@@ -170,6 +170,19 @@ async function moveBranches(s, ids, itemId, removeEmpty) {
   if (JSON.stringify([...tickets.values()]) !== before) await s.update('items', itemId, { tickets: [...tickets.values()] });
   return removed;
 }
+
+// Checks one commit against its repo's target branches now (body.target = only that one) and updates its status.
+app.post('/api/commits/:id/check', a(async (req, res) => {
+  const s = needStore();
+  const id = checkId(req.params.id);
+  const target = req.body?.target == null || req.body.target === '' ? null : String(req.body.target);
+  if (target !== null && !/^(?!-)(?!.*\.\.)[\w./-]{1,200}$/.test(target)) throw new HttpError(400, 'Invalid target branch');
+  try {
+    res.json({ ok: true, ...(await checkCommit(s, id, target)) });
+  } catch (e) {
+    throw e.status ? new HttpError(e.status, e.message) : e;
+  }
+}));
 
 app.post('/api/branches/move', a(async (req, res) => {
   const s = needStore();

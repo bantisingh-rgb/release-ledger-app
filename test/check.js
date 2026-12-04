@@ -73,6 +73,7 @@ async function gitScenario(dir) {
   assert.deepEqual(commits.map(c => c.message), ['Add A', 'Add B'], 'own commits only, oldest first');
   assert.deepEqual(commits.map(c => c.in_targets), [['yap-sandbox=merge', 'yap-production=cherry-pick'], ['yap-sandbox=merge']]);
   assert.equal(branches[0].repo, 'demo-repo');
+  assert.equal(branches[0].owner, 'me', 'a branch you created and pushed is marked as yours');
   assert.equal(branches[0].cut_parent, 'master', 'base = default branch of the repo');
   assert.deepEqual(commits[1].changes, ['second line of B']);
   assert.equal(commits[0].files, 1);

@@ -42,6 +42,7 @@ const SCHEMA = {
       { name: 'cut_parent', label: 'Cut from (parent branch)', type: 'text', max: 200 },
       { name: 'fork_point', label: 'Fork point', type: 'text', max: 40 },
       { name: 'notes', label: 'Notes', type: 'list', hint: 'One note per line' },
+      { name: 'owner', label: 'Created by', type: 'enum', options: ['', 'me', 'other'], hint: 'Filled in by git sync (me = you created it). Change it if it is wrong; sync does not overwrite it.' },
       { name: 'skip_targets', label: 'Not required for targets', type: 'list', split: /[\s,]+/, pattern: REF_RE, patternMsg: 'Invalid branch name', hint: 'Target branches this branch never goes to (e.g. a sandbox-only fix: yap-production). Its commits show "Not required" there.' },
     ],
   },

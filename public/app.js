@@ -188,7 +188,8 @@ function autoSkipOf(b) {
   const order = (state.data.repos.find(r => r.name === b.repo)?.targets) || [];
   const cut = String(b.cut_parent || '');
   const i = order.findIndex(t => cut === t || cut.endsWith(`/${t}`));
-  return i >= 0 ? order.slice(i + 1) : [];
+  // Only guess "not required" when the user has not set the branch's own list; an explicit choice wins.
+  return i >= 0 && !(b.skip_targets || []).length && b.owner !== 'me' ? order.slice(i + 1) : [];
 }
 
 // Sets (via = 'n/a') or clears (via = null) one commit's value for one target.
@@ -212,6 +213,26 @@ function skipCtl(b, t) {
   if (AUTO_SKIP.get(b.id)?.has(t)) return h('div', { class: 'skipctl', title: `Cut from ${b.cut_parent}, so it never goes to ${t}` }, `n/a · cut from ${b.cut_parent}`);
   return h('div', { class: 'skipctl' },
     h('button', { type: 'button', onclick: () => toggleBranchSkip(b, t), 'aria-label': `${b.branch} does not need to go to ${t}` }, 'skip'));
+}
+
+// Asks git now whether the commit's changes are in one target (or all) and how, then updates its status.
+async function checkCommit(c, target, button) {
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'checking…';
+  }
+  try {
+    const r = await api('POST', `/api/commits/${c.id}/check`, target ? { target } : {});
+    const lines = r.results.map(x => `${x.target}: ${x.how}`);
+    say(`${c.hash} · ${lines.join(' · ')}${r.warnings?.length ? ` (${r.warnings.join('; ')})` : ''}`, r.results.some(x => x.error));
+    await reload();
+  } catch (e) {
+    say(errText(e), true);
+    if (button) {
+      button.disabled = false;
+      button.textContent = target ? 'check' : 'Check all';
+    }
+  }
 }
 
 // Adds / removes a target from a branch's "not required for" list.
@@ -307,6 +328,15 @@ function renderMain() {
 
 // ---------- Ledger tab ----------
 
+const VIEW_KEY = 'ledger.groupBy';
+// Settings > Show: "mine" (default) hides branches git sync marked as created by someone else.
+const WHO_KEY = 'ledger.show';
+const showWho = () => (localStorage.getItem(WHO_KEY) === 'all' ? 'all' : 'mine');
+const visibleBranches = (G, itemId) => {
+  const brs = G.br.get(itemId) || [];
+  return showWho() === 'all' ? brs : brs.filter(b => b.owner !== 'other');
+};
+
 function ledgerView(G) {
   const tbody = h('tbody');
   const stats = { items: h('b', {}, '0'), branches: h('b', {}, '0'), commits: h('b', {}, '0') };
@@ -332,8 +362,13 @@ function ledgerView(G) {
   const parents = brs => [...new Set(brs.map(b => b.cut_parent || 'n/a'))].map((p, i) => [i ? ', ' : '', h('code', {}, p)]);
   const envCells = cs => targets.map(t => h('td', {}, rollBadge(envState(cs, t))));
 
+  // "Group by" choice, kept in this browser.
+  if (!f.view) f.view = localStorage.getItem(VIEW_KEY) === 'repo' ? 'repo' : 'feature';
+  // An item that is only one branch (as git sync creates it: title = branch name) is not a feature group.
+  const isStandalone = (it, brs) => brs.length === 1 && it.title === brs[0].branch;
+
   const matches = it => {
-    const brs = G.br.get(it.id) || [];
+    const brs = visibleBranches(G, it.id);
     const cs = cmOf(brs);
     if (f.kind && it.kind !== f.kind) return false;
     if (f.status && it.status !== f.status) return false;
@@ -346,17 +381,24 @@ function ledgerView(G) {
       .join(' ').toLowerCase().includes(q);
   };
 
-  function branchRows(it, b) {
+  // opts.loose: the branch is not in a feature yet (shown under its repo). opts.feature: show its feature name.
+  function branchRows(it, b, opts = {}) {
     const cs = G.cm.get(b.id) || [];
     const ms = G.mg.get(b.id) || [];
     const open = state.open.has(b.id);
-    const row = h('tr', { class: 'branch' },
+    const row = h('tr', { class: `branch${opts.top ? ' top' : ''}` },
       h('td', { class: 'btoggle' }, exp(b.id, `Show commits on ${b.branch}`)),
       h('td', { class: 'name' },
         ghLink(b.repo, `tree/${branchPath(b.branch)}`, b.branch, 'mono bname'),
+        opts.feature ? h('div', { class: 'muted' }, 'Feature: ', h('b', {}, it.title)) : null,
+        // Standalone branches have no item row above them, so show the item's tickets here.
+        opts.top && it.tickets?.length ? h('div', { class: 'muted' }, it.tickets.length > 1 ? 'Tickets: ' : 'Ticket: ',
+          it.tickets.map((t, i) => [i ? ', ' : '', ticketLink(t)])) : null,
         b.notes?.length ? h('ul', { class: 'notes' }, b.notes.map(n => h('li', {}, n))) : null,
         acts(['+ Commit', () => openForm('commits', null, b.id)], ['+ Merge', () => openForm('merges', null, b.id)],
-          ['Move', () => openMove([b.id], it.id, `Move branch ${b.branch}`), false, `Move ${b.branch} to another item`],
+          opts.loose
+            ? ['Add to feature…', () => openMove([b.id], it.id, `Add ${b.branch} to a feature`), false, `Add ${b.branch} to a feature or ticket`]
+            : ['Move', () => openMove([b.id], it.id, `Move branch ${b.branch}`), false, `Move ${b.branch} to another item`],
           ['Edit', () => openForm('branches', b), false, `Edit branch ${b.branch}`], ['Delete', () => del('branches', b, b.branch), true, `Delete branch ${b.branch}`])),
       h('td', { class: 'cut' },
         h('div', {}, 'parent: ', h('code', {}, b.cut_parent || 'n/a')),
@@ -396,9 +438,13 @@ function ledgerView(G) {
           // Quick toggle only when the cell is empty or n/a; real merge values come from git sync or the Edit form.
           const action = own === 'n/a' ? ['Clear', () => setCommitTarget(c, t, null), false, `Clear not required for ${c.hash} on ${t}`]
             : !own && !inOf(c, t) ? ['n/a', () => setCommitTarget(c, t, 'n/a'), false, `Mark ${c.hash} not required for ${t}`] : null;
-          return h('td', {}, badge(envState([c], t)), action ? acts(action) : null);
+          const check = ['check', e => checkCommit(c, t, e.currentTarget), false, `Check now if ${c.hash} is in ${t}`];
+          // Already there (merge, cherry-pick...) = nothing left to check.
+          const there = inOf(c, t) && inOf(c, t) !== 'n/a';
+          return h('td', {}, badge(envState([c], t)), acts(...(there ? [action] : [check, action]).filter(Boolean)));
         }),
-        h('td', {}, acts(['Edit', () => openForm('commits', c), false, `Edit commit ${c.hash}`], ['Delete', () => del('commits', c, c.hash), true, `Delete commit ${c.hash}`]))))
+        h('td', {}, acts(['Check all', e => checkCommit(c, null, e.currentTarget), false, `Check now if ${c.hash} is in each target branch`],
+          ['Edit', () => openForm('commits', c), false, `Edit commit ${c.hash}`], ['Delete', () => del('commits', c, c.hash), true, `Delete commit ${c.hash}`]))))
         : h('tr', {}, h('td', { colspan: String(7 + targets.length), class: 'muted' }, 'No commits recorded.'))));
 
     const mergeTable = ms.length ? h('table', { class: 'commits', style: 'margin-top:10px', 'aria-label': `Merges of ${b.branch}` },
@@ -414,37 +460,146 @@ function ledgerView(G) {
     return [row, h('tr', { class: 'bdetail' }, h('td', { colspan: String(COLS) }, commitTable, mergeTable))];
   }
 
-  function repoRows(it, brs) {
+  // Repo rows under a feature. pairs: [{ it, b }] (a same-name group has one item per branch).
+  // addItemId: item that "+ Branch" adds to (null = no "+ Branch").
+  function repoRows(groupId, pairs, addItemId, branchOpts = {}) {
     const byRepo = new Map();
-    for (const b of brs) {
-      if (f.repo && b.repo !== f.repo) continue;
-      if (!byRepo.has(b.repo)) byRepo.set(b.repo, []);
-      byRepo.get(b.repo).push(b);
+    for (const p of pairs) {
+      if (f.repo && p.b.repo !== f.repo) continue;
+      if (!byRepo.has(p.b.repo)) byRepo.set(p.b.repo, []);
+      byRepo.get(p.b.repo).push(p);
     }
     return [...byRepo].flatMap(([repo, list]) => {
-      const id = `${it.id}::${repo}`;
-      const cs = cmOf(list);
+      const id = `${groupId}::${repo}`;
+      const brs = list.map(p => p.b);
+      const cs = cmOf(brs);
       const row = h('tr', { class: 'repo' },
         h('td', {}, exp(id, `Show branches in ${repo}`)),
         h('td', { class: 'name' }, h('span', { class: 'title' }, repo || '(no repo)'),
-          acts(['+ Branch', () => openForm('branches', null, it.id, { repo })])),
-        h('td', { class: 'cut' }, parents(list)),
+          addItemId ? acts(['+ Branch', () => openForm('branches', null, addItemId, { repo })]) : null),
+        h('td', { class: 'cut' }, parents(brs)),
         h('td', {}, String(list.length)),
         h('td', {}, String(cs.length)),
         h('td', {}, diff(cs)),
         envCells(cs),
         h('td', {}, fmtCell(lastPush(cs))),
         h('td', {}));
-      return state.open.has(id) ? [row, ...list.flatMap(b => branchRows(it, b))] : [row];
+      return state.open.has(id) ? [row, ...list.flatMap(p => branchRows(p.it, p.b, branchOpts))] : [row];
     });
   }
 
+  // Standalone branches with the same name in several repos, shown together as one feature row.
+  function sameNameRows(g) {
+    const id = `v::${g.name}`;
+    const row = h('tr', { class: 'item' },
+      h('td', {}, exp(id, `Show repos for ${g.name}`)),
+      h('td', {},
+        h('span', { class: 'chip kind' }, 'branch'), ' ', h('span', { class: 'title' }, g.name),
+        h('div', { class: 'muted' }, `Same branch in ${g.list.length} repos, not grouped yet`),
+        h('div', {}, g.list.map(e => h('span', { class: 'chip' }, e.brs[0].repo))),
+        acts(['Group as one feature', () => groupSameName(g)])),
+      h('td', { class: 'cut' }, parents(g.brs)),
+      h('td', {}, String(g.brs.length)),
+      h('td', {}, String(g.cs.length)),
+      h('td', {}, diff(g.cs)),
+      envCells(g.cs),
+      h('td', {}, fmtCell(lastPush(g.cs))),
+      h('td', {}));
+    if (!state.open.has(id)) return [row];
+    return [row, ...repoRows(id, g.list.map(e => ({ it: e.it, b: e.brs[0] })), null, { loose: true })];
+  }
+
+  async function groupSameName(g) {
+    const [keep, ...rest] = g.list;
+    if (!confirm(`Group "${g.name}" from ${g.list.length} repos into one feature?\n\nThe branches, commits and merges stay as they are; they are only moved into one item. You can rename it afterwards with Edit.`)) return;
+    try {
+      await api('POST', '/api/branches/move', { ids: rest.map(e => e.brs[0].id), itemId: keep.it.id, removeEmpty: true });
+      state.open.add(keep.it.id);
+      await reload();
+      say(`"${g.name}" is now one feature with ${g.list.length} repos`);
+    } catch (e) {
+      say(errText(e), true);
+    }
+  }
+
+  // Top-level repo row for branches shown by repo (not in a feature, or "Repo → Branch" view).
+  function repoBlockRows({ repo, list, cs }) {
+    const id = `top::${repo}`;
+    const row = h('tr', { class: 'item repotop' },
+      h('td', {}, exp(id, `Show branches in ${repo}`)),
+      h('td', {},
+        h('span', { class: 'chip kind' }, 'repo'), ' ', h('span', { class: 'title' }, repo || '(no repo)'),
+        h('div', { class: 'muted' }, f.view === 'repo' ? 'All branches in this repo' : 'Branches not in a feature yet')),
+      h('td', { class: 'cut' }, parents(list.map(e => e.b))),
+      h('td', {}, String(list.length)),
+      h('td', {}, String(cs.length)),
+      h('td', {}, diff(cs)),
+      envCells(cs),
+      h('td', {}, fmtCell(lastPush(cs))),
+      h('td', {}));
+    if (!state.open.has(id)) return [row];
+    return [row, ...list.flatMap(e => branchRows(e.it, e.b, { top: true, loose: e.loose, feature: !e.loose }))];
+  }
+
+  const byActivity = (a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0); // latest activity first
+
   function draw() {
-    const items = state.data.items.filter(matches)
-      .map(it => ({ it, brs: G.br.get(it.id) || [] }))
-      .map(x => ({ ...x, cs: cmOf(x.brs), at: lastPush(cmOf(x.brs)) || x.it.created_at || '' }))
-      .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0)); // latest activity first
-    tbody.replaceChildren(...(items.length ? items.flatMap(({ it, brs, cs }) => {
+    const entries = state.data.items.filter(matches)
+      .map(it => ({ it, brs: visibleBranches(G, it.id) }))
+      // An item whose branches are all someone else's is hidden too (an item with no branch yet stays).
+      .filter(x => x.brs.length || !(G.br.get(x.it.id) || []).length)
+      .map(x => ({ ...x, cs: cmOf(x.brs), at: lastPush(cmOf(x.brs)) || x.it.created_at || '', loose: isStandalone(x.it, x.brs) }));
+
+    // Feature view: real groups as items, same-name standalone branches across repos as one row,
+    // the remaining standalone branches by repo. Repo view: every branch by repo.
+    const sameName = [];
+    const inSameName = new Set();
+    if (f.view !== 'repo') {
+      const byName = new Map();
+      for (const e of entries.filter(x => x.loose)) {
+        const n = e.brs[0].branch;
+        if (!byName.has(n)) byName.set(n, []);
+        byName.get(n).push(e);
+      }
+      for (const [name, list] of byName) {
+        if (new Set(list.map(e => e.brs[0].repo)).size < 2) continue;
+        const brs = list.map(e => e.brs[0]);
+        const cs = cmOf(brs);
+        sameName.push({ sameName: true, name, list, brs, cs, at: lastPush(cs) || '' });
+        list.forEach(e => inSameName.add(e.it.id));
+      }
+    }
+    const items = (f.view === 'repo' ? [] : [...entries.filter(x => !x.loose), ...sameName]).sort(byActivity);
+    const byRepo = new Map();
+    for (const x of f.view === 'repo' ? entries : entries.filter(e => e.loose && !inSameName.has(e.it.id))) {
+      for (const b of x.brs) {
+        if (f.repo && b.repo !== f.repo) continue;
+        const cs = G.cm.get(b.id) || [];
+        if (!byRepo.has(b.repo)) byRepo.set(b.repo, []);
+        byRepo.get(b.repo).push({ it: x.it, b, loose: x.loose, at: lastPush(cs) || b.created_at || '' });
+      }
+    }
+    const repoBlocks = [...byRepo].map(([repo, list]) => {
+      const cs = cmOf(list.map(e => e.b));
+      return { repo, list: list.sort(byActivity), cs, at: lastPush(cs) || '' };
+    }).sort(byActivity);
+
+    const section = text => h('tr', { class: 'section' }, h('td', { colspan: String(COLS) }, text));
+    const rows = [
+      ...items.flatMap(x => (x.sameName ? sameNameRows(x) : itemRows(x))),
+      ...(items.length && repoBlocks.length ? [section('Branches not in a feature, by repo')] : []),
+      ...repoBlocks.flatMap(repoBlockRows),
+    ];
+    tbody.replaceChildren(...(rows.length ? rows : [h('tr', {}, h('td', { colspan: String(COLS), class: 'empty' },
+      state.data.items.length ? 'No entries match the filters.' : 'Nothing here yet. Add a repo on the Repos tab and push a branch, or add an item.'))]));
+    const loneBranches = repoBlocks.reduce((n, r) => n + r.list.length, 0);
+    stats.items.textContent = String(items.length);
+    stats.branches.textContent = String(items.reduce((n, x) => n + x.brs.length, 0) + loneBranches);
+    stats.commits.textContent = String(items.reduce((n, x) => n + x.cs.length, 0) + repoBlocks.reduce((n, r) => n + r.cs.length, 0));
+  }
+
+  function itemRows({ it, brs, cs }) {
+    {
       const repos = [...new Set(brs.map(b => b.repo))];
       const row = h('tr', { class: 'item' },
         h('td', {}, exp(it.id, `Show repos for ${it.title}`)),
@@ -464,12 +619,8 @@ function ledgerView(G) {
         envCells(cs),
         h('td', {}, fmtCell(lastPush(cs))),
         h('td', {}, h('span', { class: `badge st-${it.status}` }, it.status)));
-      return state.open.has(it.id) ? [row, ...repoRows(it, brs)] : [row];
-    }) : [h('tr', {}, h('td', { colspan: String(COLS), class: 'empty' },
-      state.data.items.length ? 'No entries match the filters.' : 'Nothing here yet. Add a repo on the Repos tab and push a branch, or add an item.'))]));
-    stats.items.textContent = String(items.length);
-    stats.branches.textContent = String(items.reduce((n, x) => n + x.brs.length, 0));
-    stats.commits.textContent = String(items.reduce((n, x) => n + x.cs.length, 0));
+      return state.open.has(it.id) ? [row, ...repoRows(it.id, brs.map(b => ({ it, b })), it.id)] : [row];
+    }
   }
 
   const setF = k => e => { f[k] = e.target.value; draw(); };
@@ -478,6 +629,11 @@ function ledgerView(G) {
   draw();
   return h('section', { role: 'tabpanel' },
     h('div', { class: 'toolbar', role: 'search' },
+      sel('Group by', f.view, [['feature', 'Feature → Repo → Branch'], ['repo', 'Repo → Branch']], e => {
+        f.view = e.target.value;
+        localStorage.setItem(VIEW_KEY, f.view);
+        draw();
+      }),
       h('label', {}, 'Search', h('input', { type: 'search', placeholder: 'Feature, ticket, branch, hash, message...', 'aria-label': 'Search the ledger', value: f.q, oninput: setF('q') })),
       sel('Kind', f.kind, [['', 'All'], ...kindOpts], setF('kind')),
       sel('Status', f.status, [['', 'All'], ...statusOpts], setF('status')),
@@ -489,12 +645,18 @@ function ledgerView(G) {
           state.open.add(it.id);
           for (const b of G.br.get(it.id) || []) state.open.add(`${it.id}::${b.repo}`);
         }
+        for (const r of repoNames) state.open.add(`top::${r}`);
+        for (const b of state.data.branches) {
+          state.open.add(`v::${b.branch}`);
+          state.open.add(`v::${b.branch}::${b.repo}`);
+        }
         draw();
       }),
       tb('Collapse all', () => { state.open.clear(); draw(); }),
       state.data.items.some(i => i.summary === 'Added by git sync') ? tb('Auto-group', autoGroup) : null,
       tb('+ New item', () => openForm('items'), true),
       h('div', { class: 'stats', 'aria-live': 'polite' },
+        showWho() === 'mine' ? h('span', {}, 'Only your branches · ', h('a', { href: '#', onclick: e => { e.preventDefault(); state.tab = 'settings'; renderMain(); } }, 'change')) : null,
         h('span', {}, 'Items ', stats.items), h('span', {}, 'Branches ', stats.branches), h('span', {}, 'Commits ', stats.commits))),
     h('div', { class: 'wrap' }, h('table', {}, thead, tbody)));
 }
@@ -661,7 +823,19 @@ function settingsView() {
     }
   };
   const link = (label, href, download) => h('a', { class: 'tb', href, download }, label);
+  const others = state.data.branches.filter(b => b.owner === 'other').length;
+  const whoChoice = (value, title, desc) => h('label', { class: 'choice' },
+    h('input', {
+      type: 'radio', name: 'show', value, checked: showWho() === value,
+      onchange: () => { localStorage.setItem(WHO_KEY, value); say(value === 'all' ? 'Showing everyone\'s branches' : 'Showing only your branches'); },
+    }),
+    h('span', {}, h('b', {}, title), h('small', {}, desc)));
   return h('section', { role: 'tabpanel', class: 'cards' },
+    h('div', { class: 'card' }, h('h2', {}, 'Show'),
+      h('p', { class: 'gsum' }, 'Which branches the Ledger shows. Git sync marks each branch as created by you or by someone else; fix a wrong one with Edit on the branch (Created by).'),
+      h('div', { class: 'choices', role: 'radiogroup', 'aria-label': 'Show branches', style: 'grid-template-columns:repeat(2,1fr)' },
+        whoChoice('mine', 'Only mine', 'Branches you created (default).'),
+        whoChoice('all', 'Everyone', `Also other people's branches${others ? ` (${others} now)` : ''}.`))),
     h('div', { class: 'card' }, h('h2', {}, 'Storage'), h('p', { class: 'gsum' }, storageLabel(STATUS.storage)),
       tb('Change storage', () => renderSetup(true))),
     h('div', { class: 'card' }, h('h2', {}, 'Import'),
@@ -855,6 +1029,17 @@ function openForm(coll, row, parentId, defaults = {}) {
       errs[f.name]);
   });
 
+  // Tickets live on the branch's item (feature/ticket row); edit them here for convenience.
+  const brItem = coll === 'branches' && row ? state.data.items.find(i => i.id === row.item_id) : null;
+  if (brItem) {
+    const tf = SCHEMA.items.fields.find(f => f.name === 'tickets');
+    errs.tickets = h('div', { class: 'err', id: 'e_tickets' });
+    inputs.push(h('div', { class: 'fld wide' },
+      h('label', { for: 'f_tickets' }, 'Tickets'),
+      h('textarea', { id: 'f_tickets', name: 'tickets', rows: 3, 'aria-describedby': 'e_tickets', value: (brItem.tickets || []).join('\n') }),
+      h('small', {}, tf.hint, ' Shared by every branch in this item.'), errs.tickets));
+  }
+
   const save = h('button', { type: 'submit', class: 'tb primary' }, 'Save');
   const form = h('form', { novalidate: true },
     h('div', { class: 'dbody' }, h('div', { class: 'fgrid' }, inputs)),
@@ -867,8 +1052,10 @@ function openForm(coll, row, parentId, defaults = {}) {
     save.disabled = true;
     save.textContent = coll === 'repos' ? 'Finding your clone…' : 'Saving…';
     try {
-      if (row) await api('PUT', `/api/${coll}/${row.id}`, body);
-      else await api('POST', `/api/${coll}`, { ...body, parentId });
+      if (row) {
+        if (brItem) await api('PUT', `/api/items/${brItem.id}`, { tickets: form.elements.tickets.value });
+        await api('PUT', `/api/${coll}/${row.id}`, body);
+      } else await api('POST', `/api/${coll}`, { ...body, parentId });
       dlg.close();
       // Keep the new row visible: open its parents.
       if (parentId && coll === 'branches') {

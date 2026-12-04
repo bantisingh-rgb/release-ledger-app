@@ -22,12 +22,12 @@ const US = '\x1f';
 const RS = '\x1e';
 const LOG_FMT = '%x1e%H%x1f%h%x1f%an%x1f%cI%x1f%s%x1f%b%x1f';
 
-function git(cwd, args, timeout = 120000) {
+function git(cwd, args, timeout = 120000, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     execFile('git', args, {
       cwd, timeout, maxBuffer: 64 * 1024 * 1024, windowsHide: true,
       // Never wait on a credential prompt; English output for --shortstat parsing.
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' },
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', ...extraEnv },
     }, (err, stdout, stderr) => {
       if (!err) return resolve(stdout);
       if (err.code === 'ENOENT') return reject(new Error('git was not found on PATH'));
@@ -98,6 +98,9 @@ const ticketOf = name => (/(?:^|\D)(\d{5,6})(?!\d)/.exec(name) || [])[1] || null
 
 // Same "not required" rules as the Ledger (public/app.js isMergeCommit / autoSkipOf), so the sync does not
 // keep checking targets a branch or commit never has to reach.
+// Stored branches whose start point was already checked at a given tip (per server run).
+const startChecked = new Set();
+
 const isMergeCommit = c => /^Merge (branch|remote-tracking branch|pull request|commit|tag)\b/i.test(c.message || '');
 function notRequired(br, order = []) {
   const cut = String(br.cut_parent || '');
@@ -299,6 +302,38 @@ async function pushTimes(cwd, ref, baseRef, wanted) {
   return times;
 }
 
+/**
+ * Who created a branch: "me" or "other". Strongest signal first:
+ *  1. the first reflog entry of one of its remote-tracking refs is your push that created it;
+ *  2. the local branch was created here (e.g. from HEAD or master), not checked out from <remote>/<same name>;
+ *  3. otherwise the author of the branch's first own commit, counted from the parent it is closest to
+ *     (the default branch or a target); with no own commit left (fully merged), its last non-merge commit.
+ * git gc trims old reflog entries, which is why 3 is needed for older branches.
+ */
+async function ownerOf({ cwd, gitDir, local, name, refs, ref, parents, email }) {
+  if (local) {
+    for (const r of refs) {
+      const line = (await fs.promises.readFile(path.join(gitDir, 'logs', ...r.split('/')), 'utf8').catch(() => '')).split(/\r?\n/)[0] || '';
+      const [head, msg = ''] = line.split('\t');
+      if (msg.startsWith('update by push') && /^0+$/.test(head.split(' ')[0] || '')) return 'me';
+    }
+    const created = await forkOf(gitDir, name);
+    if (created) return created.from && created.from.endsWith(`/${name}`) ? 'other' : 'me';
+  }
+  let best = null;
+  for (const p of parents) {
+    const out = (await git(cwd, ['rev-list', '--count', '--first-parent', ref, `^${p}`]).catch(() => '')).trim();
+    if (!/^\d+$/.test(out)) continue;
+    const n = Number(out);
+    if (!best || n < best.n) best = { p, n };
+  }
+  const out = best && best.n > 0
+    ? await git(cwd, ['log', '--first-parent', '--reverse', '--format=%ae', ref, `^${best.p}`]).catch(() => '')
+    : await git(cwd, ['log', '-1', '--no-merges', '--format=%ae', ref]).catch(() => '');
+  const first = (out.split(/\r?\n/).find(Boolean) || '').trim().toLowerCase();
+  return first && first === email.toLowerCase() ? 'me' : 'other';
+}
+
 // The merge commit that brought `commit` into the target: first merge on the ancestry path that is not
 // part of the branch itself (a "merge master into my branch" commit is not a merge into the target).
 async function findMerge(cwd, commit, t, branchRef) {
@@ -380,17 +415,93 @@ async function syncRepo(store, idx, repo, { fetch, bases }) {
   const remotes = (await git(cwd, ['remote'])).split(/\s+/).filter(Boolean).sort((a, b) => b.length - a.length);
   const skip = new Set([baseName, ...(repo.targets || [])]);
   const newest = new Map();
+  const refsByName = new Map(); // every remote-tracking ref per branch name (for the "created by" check)
   for (const line of (await git(cwd, ['for-each-ref', '--format=%(committerdate:unix) %(objectname) %(authoremail) %(refname)', 'refs/remotes'])).split(/\r?\n/)) {
     const [ts, sha, author, ref] = line.trim().split(' ');
     if (!ref) continue;
-    if (pushedSet ? !pushedSet.has(ref) : author.toLowerCase() !== `<${email.toLowerCase()}>`) continue;
     const rest = ref.slice('refs/remotes/'.length);
     const r = remotes.find(x => rest.startsWith(`${x}/`));
     if (!r) continue;
-    const b = { ts: Number(ts), sha, ref, name: rest.slice(r.length + 1) };
+    const refName = rest.slice(r.length + 1);
+    if (!refsByName.has(refName)) refsByName.set(refName, []);
+    refsByName.get(refName).push(ref);
+    if (pushedSet ? !pushedSet.has(ref) : author.toLowerCase() !== `<${email.toLowerCase()}>`) continue;
+    const b = { ts: Number(ts), sha, ref, name: refName };
     if (b.name === 'HEAD' || skip.has(b.name) || b.ts < since) continue;
     const cur = newest.get(b.name);
     if (!cur || b.ts > cur.ts) newest.set(b.name, b);
+  }
+
+  const parents = [baseRef, ...targets.map(t => t.ref)];
+  const owner = (branchName, ref) => ownerOf({ cwd, gitDir, local, name: branchName, refs: refsByName.get(branchName) || [ref], ref, parents, email });
+
+  // Where a branch starts. Walking its own first-parent line back from the tip, the first commit that is on the
+  // first-parent line of the default branch or of a target is where it was cut; everything before belongs to
+  // that parent (a branch cut from yap-sandbox must not "own" every sandbox commit that is not in master yet).
+  // ponytail: a branch fast-forwarded into a target (no merge commit) then shows no own commits; set them by hand.
+  const firstParentLines = [];
+  for (const p of [{ name: baseName, ref: baseRef }, ...targets.map(t => ({ name: t.key, ref: t.ref }))]) {
+    const out = await git(cwd, ['rev-list', '--first-parent', '-n', '20000', p.ref]).catch(() => '');
+    firstParentLines.push({ name: p.name, set: new Set(out.split(/\r?\n/).filter(Boolean)) });
+  }
+  // Start point of a stored branch, best source first:
+  //  1. where the branch was created on this PC (local reflog);
+  //  2. the fork point stored with the branch, when it came from an import or was typed by hand
+  //     (items git sync made itself are recomputed: their stored fork point may be from the old master-based sync);
+  //  3. where the branch leaves the line of the default branch or a target (branchStart).
+  async function startOf(branchName, ref, tip, br) {
+    const created = local ? await forkOf(gitDir, branchName) : null;
+    if (created && (await exists(created.sha))) return { sha: created.sha, parent: created.from && created.from !== 'HEAD' ? created.from : null };
+    if (br && br.fork_point && tip) {
+      const item = await store.get('items', br.item_id);
+      if (item && item.summary !== 'Added by git sync') {
+        const sha = (await git(cwd, ['rev-parse', '--verify', '--quiet', `${br.fork_point}^{commit}`]).catch(() => '')).trim();
+        const inside = sha && await git(cwd, ['merge-base', '--is-ancestor', sha, tip]).then(() => true, () => false);
+        if (inside) return { sha, parent: null, stored: true };
+      }
+    }
+    return branchStart(ref);
+  }
+
+  async function branchStart(ref) {
+    const out = await git(cwd, ['rev-list', '--first-parent', '-n', '3000', ref]).catch(() => '');
+    for (const sha of out.split(/\r?\n/).filter(Boolean)) {
+      const hit = firstParentLines.find(p => p.set.has(sha));
+      if (hit) return { sha, parent: hit.name };
+    }
+    return null;
+  }
+
+  // Removes stored commits and merges of a branch that come from before its start point (from the branch it was
+  // cut from). Commits after the start, and commits git no longer has, are kept.
+  // Keeps only stored commits on the branch's own line (first-parent, after the start point). Removes the ones
+  // from before the start (inherited from the branch it was cut from) and the ones that came in by merging
+  // another branch in. Commits git does not know (typed by hand, rewritten history) are kept.
+  async function dropInherited(br, start, tip) {
+    // Start = tip (no own commit, e.g. fast-forwarded into a target): cannot tell, keep everything.
+    if (!start || !tip || start === tip) return 0;
+    const own = (await git(cwd, ['rev-list', '--first-parent', '-n', '5000', tip, `^${start}`]).catch(() => null));
+    if (own === null) return 0;
+    const ownList = own.split(/\r?\n/).filter(Boolean);
+    const isOwn = hash => ownList.some(full => full.startsWith(String(hash).toLowerCase()));
+    const known = async hash => !!hash && await git(cwd, ['cat-file', '-e', `${hash}^{commit}`]).then(() => true, () => false);
+    let dropped = 0;
+    const isOld = async hash => !!hash && await git(cwd, ['merge-base', '--is-ancestor', hash, start]).then(() => true, () => false);
+    for (const c of idx.commits.get(br.id) || []) {
+      if (!c.hash || isOwn(c.hash) || !(await known(c.hash))) continue;
+      await store.remove('commits', c.id);
+      dropped++;
+    }
+    for (const m of idx.merges.get(br.id) || []) {
+      if (m.via === 'fast-forward' || !(await isOld(m.merge_commit))) continue;
+      await store.remove('merges', m.id);
+      dropped++;
+    }
+    if (dropped) {
+      idx.commits.set(br.id, await store.list('commits', br.id));
+      idx.merges.set(br.id, await store.list('merges', br.id));
+    }
+    return dropped;
   }
 
   const stats = { branches: 0, added: 0, updated: 0, skipped: 0 };
@@ -398,7 +509,21 @@ async function syncRepo(store, idx, repo, { fetch, bases }) {
     // Already-done branches cost nothing: when the tip has not moved since the last sync, only the targets
     // that still have a commit without a value are checked; none left = the branch is skipped (no git calls).
     const known = idx.branch.get(`${name}\0${b.name}`);
-    const tipSame = !!known && known.tip === b.sha.slice(0, 8);
+    // Start point: created locally > stored (imported / by hand) > where it left its parent's line.
+    const created = local ? await forkOf(gitDir, b.name) : null;
+    const start = await startOf(b.name, b.ref, b.sha, known);
+    const startSha = start?.sha || null;
+    const startMoved = !!known && !!startSha && known.fork_point !== startSha.slice(0, 8);
+    // Once per branch and tip (per server run): drop stored commits / merges from before the start point,
+    // also when the start point did not change (rows left by an older sync that counted from master).
+    if (known && startSha) {
+      const checkKey = `${cwd}\0${known.id}\0${b.sha}`;
+      if (!startChecked.has(checkKey)) {
+        startChecked.add(checkKey);
+        stats.updated += await dropInherited(known, startSha, b.sha);
+      }
+    }
+    const tipSame = !!known && known.tip === b.sha.slice(0, 8) && !startMoved;
     let runTargets = targets;
     if (tipSame) {
       const skip = notRequired(known, repo.targets);
@@ -410,15 +535,15 @@ async function syncRepo(store, idx, repo, { fetch, bases }) {
       }
     }
 
-    // Exclude the default branch and, when known, everything before the local branch was created
-    // (a branch cut from yap-sandbox would otherwise "own" every sandbox commit not yet in master).
-    const created = local ? await forkOf(gitDir, b.name) : null;
-    const fork = created && (await exists(created.sha)) ? created.sha : null;
-    const limit = fork || baseRef;
+    // Only the branch's own line after its start point (commits merged in from other branches are not its own).
+    const limit = startSha || baseRef;
     // ponytail: at most 200 commits per branch; a branch with more is almost certainly cut from another long-lived branch.
-    const commits = parseLog(await git(cwd, ['log', '--no-merges', '-F', '-i', `--author=${email}`, '--abbrev=8', '-n200',
-      `--format=${LOG_FMT}`, '--shortstat', b.ref, `^${baseRef}`, ...(fork ? [`^${fork}`] : [])]));
-    if (!commits.length) continue;
+    const commits = parseLog(await git(cwd, ['log', '--first-parent', '--no-merges', '-F', '-i', `--author=${email}`, '--abbrev=8', '-n200',
+      `--format=${LOG_FMT}`, '--shortstat', b.ref, `^${limit}`]));
+    if (!commits.length) {
+      if (known && startMoved) await store.update('branches', known.id, valid('branches', { fork_point: startSha.slice(0, 8) }, true));
+      continue;
+    }
     stats.branches++;
 
     // Per target: "merge" when the commit is an ancestor of it, "cherry-pick" when an equal patch is there.
@@ -443,9 +568,9 @@ async function syncRepo(store, idx, repo, { fetch, bases }) {
     }
     // Push times and fork point only change when the branch moved.
     const pushed = local && !tipSame ? await pushTimes(cwd, b.ref, baseRef, new Set(commits.map(c => c.full))) : new Map();
-    const forkPoint = tipSame ? known.fork_point
-      : fork ? fork.slice(0, 8) : (await git(cwd, ['merge-base', baseRef, b.ref]).catch(() => '')).trim().slice(0, 8) || null;
-    const cutFrom = created?.from || baseName;
+    const forkPoint = startSha ? startSha.slice(0, 8)
+      : tipSame ? known.fork_point : (await git(cwd, ['merge-base', baseRef, b.ref]).catch(() => '')).trim().slice(0, 8) || null;
+    const cutFrom = created?.from && created.from !== 'HEAD' ? created.from : start?.parent || baseName;
 
     // Branch (and its item) by repo + branch name, so manual entries are reused.
     const key = `${name}\0${b.name}`;
@@ -458,15 +583,19 @@ async function syncRepo(store, idx, repo, { fetch, bases }) {
         tickets: ticket ? [ticket] : [], owner: commits[0].author, summary: 'Added by git sync',
       }));
       br = await store.create('branches', valid('branches', {
-        repo: name, branch: b.name, tip: b.sha.slice(0, 8), cut_parent: cutFrom, fork_point: forkPoint,
+        repo: name, branch: b.name, tip: b.sha.slice(0, 8), cut_parent: cutFrom, fork_point: forkPoint, owner: await owner(b.name, b.ref),
       }), item.id);
       idx.branch.set(key, br);
       stats.added++;
     } else {
       const patch = {};
       if (br.tip !== b.sha.slice(0, 8)) patch.tip = b.sha.slice(0, 8);
-      if (isEmpty(br.cut_parent)) patch.cut_parent = cutFrom;
-      if (isEmpty(br.fork_point) && forkPoint) patch.fork_point = forkPoint;
+      // Start point found again (or corrected): parent and fork point follow it.
+      if (forkPoint && br.fork_point !== forkPoint) {
+        patch.fork_point = forkPoint;
+        patch.cut_parent = cutFrom;
+      } else if (isEmpty(br.cut_parent)) patch.cut_parent = cutFrom;
+      if (isEmpty(br.owner)) patch.owner = await owner(b.name, b.ref);
       if (Object.keys(patch).length) {
         Object.assign(br, await store.update('branches', br.id, valid('branches', patch, true)));
         stats.updated++;
@@ -510,6 +639,34 @@ async function syncRepo(store, idx, repo, { fetch, bases }) {
       if (ms.some(x => x.target === m.target && (same(x.merge_commit, m.merge_commit) || m.via === 'fast-forward'))) continue;
       ms.push(await store.create('merges', valid('merges', m), br.id));
       stats.added++;
+    }
+  }
+  // Stored branches of this repo that the loop above did not visit (added earlier, imported, or by hand),
+  // while they are still in the clone:
+  //  - fill in "created by" once (a set value is never overwritten);
+  //  - find their start point; when it differs from the stored one, drop the commits and merges from before it.
+  for (const br of idx.branch.values()) {
+    if (br.repo !== name || newest.has(br.branch)) continue;
+    const refs = refsByName.get(br.branch);
+    if (!refs?.length) continue;
+    const ref = refs.find(r => r.startsWith(`refs/remotes/${remote}/`)) || refs[0];
+    // Checked before at this tip and nothing to fill: skip (keeps the 5-minute sync cheap).
+    const tipNow = (await git(cwd, ['rev-parse', ref]).catch(() => '')).trim();
+    const cacheKey = `${cwd}\0${br.id}\0${tipNow}`;
+    if (startChecked.has(cacheKey) && !isEmpty(br.owner)) continue;
+    startChecked.add(cacheKey);
+    const patch = {};
+    if (isEmpty(br.owner)) patch.owner = await owner(br.branch, ref);
+    const created = local ? await forkOf(gitDir, br.branch) : null;
+    const start = await startOf(br.branch, ref, tipNow, br);
+    if (start) stats.updated += await dropInherited(br, start.sha, tipNow);
+    if (start && !start.stored && br.fork_point !== start.sha.slice(0, 8)) {
+      patch.fork_point = start.sha.slice(0, 8);
+      patch.cut_parent = created?.from && created.from !== 'HEAD' ? created.from : start.parent || br.cut_parent;
+    }
+    if (Object.keys(patch).length) {
+      Object.assign(br, await store.update('branches', br.id, valid('branches', patch, true)));
+      stats.updated++;
     }
   }
   return { stats, warnings, fetched, path: local ? cwd : null };
@@ -637,4 +794,212 @@ class GitSync {
   }
 }
 
-module.exports = { GitSync, groupTarget, completeRepo, detectClone, normUrl, repoName, parseRemotes, parseLog, parseReflog, ticketOf, prOf };
+/**
+ * Line-level check that a commit's changes are in `ref`, for when its patch no longer applies because the code
+ * around it changed there. Per changed file:
+ *  - deleted by the commit: the file must be gone in the target;
+ *  - binary: the target file must be the same as after the commit;
+ *  - text: every line the commit added must be in the target file, and every line it removed must not be there
+ *    more often than in the file after the commit (it may still exist elsewhere in the file).
+ * Lines are compared trimmed; lines with fewer than 3 visible characters ({, }, ...) are ignored.
+ * ponytail: line matching, not a real diff3; a commit that only adds very common lines can match by chance.
+ */
+async function linesPresent(cwd, parent, full, ref) {
+  const out = await git(cwd, ['diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff', parent, full]).catch(() => '');
+  if (!out.trim()) return false;
+  const files = [];
+  let cur = null;
+  for (const line of out.split(/\r?\n/)) {
+    const head = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
+    if (head) {
+      cur = { path: head[2], added: [], removed: [], deleted: false, binary: false };
+      files.push(cur);
+    } else if (!cur) continue;
+    else if (line.startsWith('deleted file mode')) cur.deleted = true;
+    else if (line.startsWith('Binary files')) cur.binary = true;
+    else if (line.startsWith('+++') || line.startsWith('---')) continue;
+    else if (line.startsWith('+')) cur.added.push(line.slice(1).trim());
+    else if (line.startsWith('-')) cur.removed.push(line.slice(1).trim());
+  }
+  const significant = l => l.replace(/\s/g, '').length >= 3;
+  const show = spec => git(cwd, ['show', spec]).then(s => s.split(/\r?\n/).map(l => l.trim()), () => null);
+  const count = (lines, l) => lines.reduce((n, x) => n + (x === l ? 1 : 0), 0);
+  let checked = 0;
+  for (const f of files) {
+    if (f.deleted) {
+      if (await git(cwd, ['cat-file', '-e', `${ref}:${f.path}`]).then(() => true, () => false)) return false;
+      checked++;
+      continue;
+    }
+    if (f.binary) {
+      const a = (await git(cwd, ['rev-parse', `${full}:${f.path}`]).catch(() => '')).trim();
+      const b = (await git(cwd, ['rev-parse', `${ref}:${f.path}`]).catch(() => '')).trim();
+      if (!a || a !== b) return false;
+      checked++;
+      continue;
+    }
+    const added = f.added.filter(significant);
+    const removed = f.removed.filter(significant);
+    if (!added.length && !removed.length) continue;
+    const target = await show(`${ref}:${f.path}`);
+    if (!target) return false;
+    const after = removed.length ? (await show(`${full}:${f.path}`)) || [] : [];
+    const targetSet = new Set(target);
+    if (added.some(l => !targetSet.has(l))) return false;
+    if (removed.some(l => count(target, l) > count(after, l))) return false;
+    checked++;
+  }
+  return checked > 0;
+}
+
+// A commit in the target with the same title and the same files with the same added/removed counts
+// (a copy that was edited a little for the target). Returns its short hash or null.
+// ponytail: title + numstat match, not a content diff; two unrelated commits with both equal would match.
+// filesOnly: compare only the file list (a copy edited for the target has different line counts).
+async function sameCopy(cwd, full, ref, filesOnly = false) {
+  const subject = (await git(cwd, ['log', '-1', '--format=%s', full]).catch(() => '')).trim();
+  if (!subject) return null;
+  const stat = h => git(cwd, ['show', '--numstat', '--no-renames', '--format=', h])
+    .then(s => (filesOnly ? s.split(/\r?\n/).map(l => l.split('\t')[2]).filter(Boolean).sort().join('\n') : s.trim()), () => '');
+  const want = await stat(full);
+  if (!want) return null;
+  // A GitHub squash merge keeps the title and adds " (#PR)", so compare titles without that suffix.
+  const bare = s => s.replace(/ \(#\d+\)$/, '');
+  const cands = (await git(cwd, ['log', ref, '--no-merges', '-n', '20', '--fixed-strings', `--grep=${bare(subject)}`, '--format=%H%x09%s']).catch(() => ''))
+    .split(/\r?\n/).map(l => l.split('\t')).filter(([h, s]) => h && s && bare(s) === bare(subject));
+  for (const [h, s] of cands) if (await stat(h) === want) return { hash: h.slice(0, 8), squash: s !== subject };
+  return null;
+}
+
+/**
+ * Checks one stored commit against its repo's target branches (or only `onlyTarget`), right now:
+ *   merge        the commit itself is in the target (merged, or the branch was fast-forwarded into it);
+ *   cherry-pick  a commit with the same patch is in the target (git cherry / patch-id);
+ *   squash       its changes are already in the target's files although the commit is not (squash merge,
+ *                manual copy): the commit's diff applies in reverse to the target, checked on a temporary
+ *                index, so no working files are touched;
+ *   not there    none of the above.
+ * Updates the commit's status per target ("n/a" set by hand stays when the changes are not there) and adds the
+ * merge record when a merge commit is found. Target branches are fetched first (remote-tracking refs only).
+ */
+async function checkCommit(store, commitId, onlyTarget = null) {
+  const fail = (status, message) => Object.assign(new Error(message), { status });
+  const c = await store.get('commits', commitId);
+  if (!c) throw fail(404, 'Commit not found');
+  const br = await store.get('branches', c.branch_id);
+  if (!br) throw fail(404, 'Branch not found');
+  const repo = (await store.list('repos')).find(r => r.name === br.repo);
+  if (!repo) throw fail(400, `Repo "${br.repo}" is not set up on the Repos tab`);
+  const all = repo.targets || [];
+  if (onlyTarget && !all.includes(onlyTarget)) throw fail(400, `"${onlyTarget}" is not a target branch of ${br.repo}`);
+  const targets = onlyTarget ? [onlyTarget] : all;
+  if (!targets.length) throw fail(400, `No target branches set for ${br.repo} (Repos tab)`);
+
+  const { cwd, remote } = await prepare(repo);
+  const refOf = n => (remote ? `refs/remotes/${remote}/${n}` : `refs/release-ledger/${n}`);
+  const full = (await git(cwd, ['rev-parse', '--verify', '--quiet', `${c.hash}^{commit}`]).catch(() => '')).trim();
+  if (!full) throw fail(404, `Commit ${c.hash} is not in the local clone of ${br.repo} (fetch or pull it first)`);
+
+  const warnings = [];
+  for (const t of targets) {
+    const args = remote
+      ? ['fetch', '--quiet', '--no-tags', remote, t]
+      : ['fetch', '--quiet', '--no-tags', '--force', repo.url, `refs/heads/${t}:${refOf(t)}`];
+    await git(cwd, args, 120000).catch(e => warnings.push(`Could not fetch ${t}, used the last fetched copy (${e.message})`));
+  }
+
+  const parent = (await git(cwd, ['rev-parse', '--verify', '--quiet', `${full}^`]).catch(() => '')).trim();
+  let patchFile = null;
+  const results = [];
+  try {
+    for (const t of targets) {
+      const ref = refOf(t);
+      if (!(await git(cwd, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).then(() => true, () => false))) {
+        results.push({ target: t, via: null, how: `Branch ${t} not found` , error: true });
+        continue;
+      }
+      if (await git(cwd, ['merge-base', '--is-ancestor', full, ref]).then(() => true, () => false)) {
+        const m = await findMerge(cwd, { full, hash: c.hash }, { key: t, ref }, full).catch(() => null);
+        const how = m && m.via === 'merge'
+          ? `merged${m.pr ? ` by PR #${m.pr}` : ''} in ${m.merge_commit}${m.merged_at ? ` on ${m.merged_at.slice(0, 16).replace('T', ' ')}` : ''}`
+          : 'the commit is in it (fast-forward / direct push)';
+        results.push({ target: t, via: 'merge', how, merge: m });
+        continue;
+      }
+      if (parent) {
+        const out = await git(cwd, ['cherry', ref, full, parent]).catch(() => '');
+        if (/^- /m.test(out)) {
+          results.push({ target: t, via: 'cherry-pick', how: 'an equal commit is in it (cherry-picked)' });
+          continue;
+        }
+        if (!patchFile) {
+          const diff = await git(cwd, ['diff', '--binary', parent, full]);
+          if (diff.trim()) {
+            patchFile = path.join(os.tmpdir(), `ledger-check-${process.pid}-${Date.now()}.patch`);
+            await fs.promises.writeFile(patchFile, diff);
+          }
+        }
+        if (patchFile) {
+          const index = path.join(os.tmpdir(), `ledger-check-${process.pid}-${Date.now()}.index`);
+          const env = { GIT_INDEX_FILE: index };
+          try {
+            await git(cwd, ['read-tree', ref], 120000, env);
+            const present = await git(cwd, ['apply', '--cached', '--check', '-R', patchFile], 120000, env).then(() => true, () => false);
+            if (present) {
+              results.push({ target: t, via: 'squash', how: 'its changes are already in it (squash merge or copied by hand)' });
+              continue;
+            }
+          } finally {
+            await fs.promises.rm(index, { force: true }).catch(() => {});
+          }
+        }
+        const copy = await sameCopy(cwd, full, ref);
+        if (copy) {
+          results.push(copy.squash
+            ? { target: t, via: 'squash', how: `squash-merged as ${copy.hash} (same title and files)` }
+            : { target: t, via: 'cherry-pick', how: `a copy with the same title and files is in it (${copy.hash})` });
+          continue;
+        }
+        // Same changes, different surroundings (the file changed around them in the target): compare lines.
+        if (await linesPresent(cwd, parent, full, ref)) {
+          results.push({ target: t, via: 'squash', how: 'its changed lines are in it (applied with other changes around them)' });
+          continue;
+        }
+        // Last resort: same title and same files, but edited for the target (different line counts).
+        const edited = await sameCopy(cwd, full, ref, true);
+        if (edited) {
+          results.push(edited.squash
+            ? { target: t, via: 'squash', how: `squash-merged as ${edited.hash} (same title and files, edited while merging); check its diff` }
+            : { target: t, via: 'cherry-pick', how: `an edited copy with the same title and files is in it (${edited.hash}); check its diff` });
+          continue;
+        }
+      }
+      results.push({ target: t, via: null, how: 'not there yet' });
+    }
+  } finally {
+    if (patchFile) await fs.promises.rm(patchFile, { force: true }).catch(() => {});
+  }
+
+  // Store the result per target. "n/a" (not required, set by hand) is kept when the changes are not there.
+  let lines = [...(c.in_targets || [])];
+  for (const r of results) {
+    if (r.error) continue;
+    const key = `${r.target}=`;
+    const cur = lines.find(x => x.startsWith(key));
+    if (!r.via && cur === `${key}n/a`) continue;
+    lines = lines.filter(x => !x.startsWith(key));
+    if (r.via) lines.push(`${key}${r.via}`);
+  }
+  const updated = await store.update('commits', c.id, valid('commits', { in_targets: lines }, true));
+
+  const merges = await store.list('merges', br.id);
+  for (const r of results) {
+    const m = r.merge;
+    if (!m || m.via !== 'merge' || !m.merge_commit) continue;
+    if (merges.some(x => x.target === m.target && String(x.merge_commit || '').slice(0, 7) === m.merge_commit.slice(0, 7))) continue;
+    await store.create('merges', valid('merges', m), br.id);
+  }
+  return { commit: updated, results: results.map(({ merge, ...r }) => r), warnings };
+}
+
+module.exports = { GitSync, checkCommit, groupTarget, completeRepo, detectClone, normUrl, repoName, parseRemotes, parseLog, parseReflog, ticketOf, prOf };

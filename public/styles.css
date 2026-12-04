@@ -44,6 +44,11 @@ tr.branch > td.btoggle { padding-left:44px; }
 tr.branch > td.name { padding-left:12px; }
 tr.branch:hover > td { background:#f7f8fa; }
 tr.branch .bname { font-weight:700; }
+/* Branches shown directly under a top-level repo row (not in a feature / "Repo → Branch" view) */
+tr.branch.top > td.btoggle { padding-left:24px; }
+tr.item.repotop > td { background:#f8fafc; }
+tr.item.repotop:hover > td { background:#f1f5f9; }
+tr.section > td { background:#f3f4f6; color:var(--muted); font-size:12px; font-weight:700; text-transform:uppercase; letter-spacing:.03em; padding:7px 10px; }
 /* Level 4: commits of an open branch */
 tr.bdetail > td { background:#fcfcfd; padding:4px 14px 14px 80px; }
 .commits { width:100%; border:1px solid var(--line); border-radius:8px; overflow:hidden; background:#fff; }
@@ -75,7 +80,7 @@ ul.changes li { margin:2px 0; }
 .add { color:var(--ok); } .del { color:var(--no); }
 code, .mono { font-family:ui-monospace, Consolas, monospace; font-size:12px; }
 a { color:#c2570c; text-decoration:none; } a:hover { text-decoration:underline; }
-td.cut { font-size:12px; white-space:nowrap; }
+td.cut { font-size:12px; white-space:wrap; overflow: hidden; }
 .notes { margin:6px 0 0; padding-left:16px; font-size:12px; color:var(--warn); }
 .empty { padding:30px; text-align:center; color:var(--muted); }
 .sr { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
